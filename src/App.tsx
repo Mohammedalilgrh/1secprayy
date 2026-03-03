@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Player } from '@remotion/player';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Player, PlayerRef } from '@remotion/player';
 import { MainVideo, VideoSegment } from './remotion/Video';
-import { generateVideoScript, VideoScript } from './services/videoService';
+import { generateVideoScript, generateBulkVideoScripts, VideoScript } from './services/videoService';
 import { GoogleGenAI } from "@google/genai";
 import { 
   Sparkles, 
@@ -13,7 +13,10 @@ import {
   AlertCircle,
   Key,
   Download,
-  CheckCircle2
+  CheckCircle2,
+  Layers,
+  ChevronRight,
+  ChevronLeft
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { clsx, type ClassValue } from 'clsx';
@@ -36,66 +39,145 @@ declare global {
 export default function App() {
   const [prompt, setPrompt] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
-  const [script, setScript] = useState<VideoScript | null>(null);
-  const [segments, setSegments] = useState<VideoSegment[]>([]);
+  const [videoCount, setVideoCount] = useState(1);
+  const [isExporting, setIsExporting] = useState(false);
+  const [renderedVideoUrl, setRenderedVideoUrl] = useState<string | null>(null);
+  const [generatedVideos, setGeneratedVideos] = useState<{ script: VideoScript; segments: VideoSegment[] }[]>([]);
+  const [activeVideoIndex, setActiveVideoIndex] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [generationStatus, setGenerationStatus] = useState<string>('');
+  const playerRef = useRef<PlayerRef>(null);
 
-  const generateVideo = async () => {
+  const generateVideos = async () => {
     if (!prompt.trim()) return;
     setIsGenerating(true);
     setError(null);
-    setGenerationStatus('Generating script and animations...');
+    setGenerationStatus(`جاري تصميم ${videoCount} مقاطع...`);
 
     try {
-      // 1. Generate Script
-      const videoScript = await generateVideoScript(prompt);
-      setScript(videoScript);
-
-      // 2. Map script to segments (no Veo generation)
-      const newSegments: VideoSegment[] = videoScript.segments.map(s => ({
-        text: s.text,
-        durationInSeconds: s.durationInSeconds,
-        // We can add a random gradient or color here if we want
-      }));
+      const scripts = await generateBulkVideoScripts(prompt, videoCount);
       
-      setSegments(newSegments);
+      const newVideos = scripts.map(script => ({
+        script,
+        segments: script.segments.map(s => ({
+          text: s.text,
+          durationInSeconds: s.durationInSeconds,
+        }))
+      }));
+
+      setGeneratedVideos(newVideos);
+      setActiveVideoIndex(0);
+      setRenderedVideoUrl(null);
     } catch (err: any) {
-      setError(err.message || 'Something went wrong during generation.');
+      setError(err.message || 'حدث خطأ أثناء التصميم.');
     } finally {
       setIsGenerating(false);
       setGenerationStatus('');
     }
   };
 
-  const totalDuration = segments.reduce((acc, s) => acc + s.durationInSeconds, 0);
+  const downloadVideo = async () => {
+    if (!generatedVideos.length) return;
+    setIsExporting(true);
+    setRenderedVideoUrl(null);
+    
+    try {
+      // Wait for React to re-render and mount the Player
+      // We use a longer initial wait and then a retry loop
+      let canvas: HTMLCanvasElement | null = null;
+      
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        
+        // Try to find the canvas inside our tagged phone frame
+        const phoneFrame = document.querySelector('[data-phone-frame]');
+        canvas = phoneFrame?.querySelector('canvas') as HTMLCanvasElement;
+        
+        if (canvas && playerRef.current) break;
+      }
+
+      if (!canvas || !playerRef.current) {
+        throw new Error('لم يتم العثور على مشغل الفيديو. يرجى التأكد من ظهور الفيديو على الشاشة والمحاولة مرة أخرى.');
+      }
+
+      // Seek to start and play for clean capture
+      playerRef.current.seekTo(0);
+      await playerRef.current.play();
+
+      // Try different mime types for better compatibility
+      const mimeTypes = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+        'video/mp4'
+      ];
+      
+      let selectedMimeType = '';
+      for (const type of mimeTypes) {
+        if (MediaRecorder.isTypeSupported(type)) {
+          selectedMimeType = type;
+          break;
+        }
+      }
+
+      const stream = canvas.captureStream(30);
+      const recorder = new MediaRecorder(stream, {
+        mimeType: selectedMimeType
+      });
+
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data);
+      };
+      
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: selectedMimeType || 'video/webm' });
+        const url = URL.createObjectURL(blob);
+        setRenderedVideoUrl(url);
+        setIsExporting(false);
+        
+        // Auto-trigger download for better UX
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `spiritual-video-${activeVideoIndex + 1}.${selectedMimeType.includes('mp4') ? 'mp4' : 'webm'}`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      };
+
+      recorder.start();
+      
+      setTimeout(() => {
+        recorder.stop();
+        if (playerRef.current) playerRef.current.pause();
+      }, totalDuration * 1000 + 1000);
+
+    } catch (err: any) {
+      console.error('Export error:', err);
+      alert('عذراً، حدث خطأ أثناء التجهيز. يرجى المحاولة مرة أخرى.');
+      setIsExporting(false);
+    }
+  };
+
+  const currentVideo = generatedVideos[activeVideoIndex];
+  const totalDuration = currentVideo?.segments.reduce((acc, s) => acc + s.durationInSeconds, 0) || 0;
 
   return (
     <div className="min-h-screen bg-[#050505] text-white font-sans selection:bg-emerald-500/30">
-      {/* Background Glow */}
-      <div className="fixed inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute -top-[10%] -left-[10%] w-[40%] h-[40%] bg-emerald-500/10 blur-[120px] rounded-full" />
-        <div className="absolute -bottom-[10%] -right-[10%] w-[40%] h-[40%] bg-blue-500/10 blur-[120px] rounded-full" />
-      </div>
-
-      <div className="relative max-w-6xl mx-auto px-6 py-12 grid grid-cols-1 lg:grid-cols-2 gap-12 items-center min-h-screen">
+      <div className="relative max-w-5xl mx-auto px-6 py-12 grid grid-cols-1 lg:grid-cols-2 gap-12 items-center min-h-screen">
         
         {/* Left Column: Controls */}
         <div className="space-y-8">
           <motion.div 
-            initial={{ opacity: 0, y: 20 }}
+            initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
-            className="space-y-4"
+            className="space-y-2"
           >
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-medium uppercase tracking-wider">
-              <Sparkles className="w-3 h-3" />
-              Islamic Spiritual Studio
-            </div>
-            <h1 className="text-6xl font-bold tracking-tight leading-[1.1]">
-              صمم <span className="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-blue-500">مقاطع روحانية</span> بالعربية.
+            <h1 className="text-5xl font-bold tracking-tight">
+              مقاطع <span className="text-emerald-400">روحانية</span>
             </h1>
-            <p className="text-zinc-400 text-lg max-w-md">
-              أنشئ فيديوهات إسلامية مؤثرة بخلفيات سوداء نقية وخطوط عربية أنيقة.
+            <p className="text-zinc-500 text-lg">
+              أنشئ فيديوهات إسلامية بسيطة ومؤثرة.
             </p>
           </motion.div>
 
@@ -113,25 +195,42 @@ export default function App() {
               </div>
             </div>
 
+            <div className="space-y-4 p-4 rounded-2xl bg-zinc-900/50 border border-zinc-800">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-zinc-400">
+                  <Layers className="w-4 h-4" />
+                  <span className="text-sm font-medium">عدد المقاطع: {videoCount}</span>
+                </div>
+              </div>
+              <input
+                type="range"
+                min="1"
+                max="10"
+                value={videoCount}
+                onChange={(e) => setVideoCount(parseInt(e.target.value))}
+                className="w-full h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+              />
+            </div>
+
             <button
-              onClick={generateVideo}
+              onClick={generateVideos}
               disabled={isGenerating || !prompt.trim()}
               className={cn(
                 "w-full py-4 px-6 rounded-2xl font-bold text-lg transition-all flex items-center justify-center gap-3",
                 isGenerating 
                   ? "bg-zinc-800 text-zinc-500 cursor-not-allowed" 
-                  : "bg-gradient-to-r from-emerald-500 to-blue-600 hover:scale-[1.02] active:scale-[0.98] shadow-lg shadow-emerald-500/20"
+                  : "bg-emerald-500 hover:bg-emerald-400 text-white shadow-lg shadow-emerald-500/20"
               )}
             >
               {isGenerating ? (
                 <>
                   <Loader2 className="w-5 h-5 animate-spin" />
-                  {generationStatus || 'جاري التصميم...'}
+                  جاري التصميم...
                 </>
               ) : (
                 <>
                   <Play className="w-5 h-5 fill-current" />
-                  إنشاء الفيديو
+                  إنشاء المقاطع
                 </>
               )}
             </button>
@@ -148,7 +247,7 @@ export default function App() {
             </motion.div>
           )}
 
-          {segments.length > 0 && (
+          {generatedVideos.length > 0 && (
             <div className="grid grid-cols-3 gap-4">
               <div className="p-4 rounded-xl bg-zinc-900/50 border border-zinc-800">
                 <div className="text-zinc-500 text-[10px] uppercase tracking-widest mb-1">المدة</div>
@@ -156,7 +255,7 @@ export default function App() {
               </div>
               <div className="p-4 rounded-xl bg-zinc-900/50 border border-zinc-800">
                 <div className="text-zinc-500 text-[10px] uppercase tracking-widest mb-1">المقاطع</div>
-                <div className="text-xl font-mono">{segments.length}</div>
+                <div className="text-xl font-mono">{currentVideo?.segments.length}</div>
               </div>
               <div className="p-4 rounded-xl bg-zinc-900/50 border border-zinc-800">
                 <div className="text-zinc-500 text-[10px] uppercase tracking-widest mb-1">الدقة</div>
@@ -164,29 +263,27 @@ export default function App() {
               </div>
             </div>
           )}
-
-          <div className="p-6 rounded-2xl bg-zinc-900/30 border border-zinc-800/50 space-y-3">
-            <h3 className="text-sm font-semibold text-zinc-300 flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-emerald-400" />
-              Pro Tips
-            </h3>
-            <ul className="text-xs text-zinc-500 space-y-2 list-disc pl-4">
-              <li>Be specific about the mood (e.g., "cinematic", "high-energy", "calm").</li>
-              <li>Mention the target audience for a more tailored script.</li>
-              <li>Short, punchy prompts work best for viral-style captions.</li>
-            </ul>
-          </div>
         </div>
 
         {/* Right Column: Preview */}
-        <div className="flex flex-col items-center justify-center">
+        <div className="flex flex-col items-center justify-center space-y-6">
           <div className="relative group">
             {/* Phone Frame */}
-            <div className="relative w-[320px] h-[570px] bg-zinc-900 rounded-[3rem] border-[8px] border-zinc-800 shadow-2xl overflow-hidden">
-              {segments.length > 0 ? (
+            <div data-phone-frame className="relative w-[320px] h-[570px] bg-zinc-900 rounded-[3rem] border-[8px] border-zinc-800 shadow-2xl overflow-hidden">
+              {renderedVideoUrl ? (
+                <video 
+                  src={renderedVideoUrl} 
+                  controls 
+                  className="w-full h-full object-cover"
+                  autoPlay
+                  loop
+                />
+              ) : generatedVideos.length > 0 ? (
                 <Player
+                  ref={playerRef}
+                  key={activeVideoIndex}
                   component={MainVideo}
-                  inputProps={{ segments }}
+                  inputProps={{ segments: currentVideo.segments }}
                   durationInFrames={Math.max(1, Math.floor(totalDuration * 30))}
                   fps={30}
                   compositionWidth={1080}
@@ -199,11 +296,14 @@ export default function App() {
                   loop
                 />
               ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center text-zinc-700 space-y-4 p-8 text-center">
+                <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center space-y-4">
                   <div className="w-16 h-16 rounded-full bg-zinc-800 flex items-center justify-center">
-                    <Video className="w-8 h-8" />
+                    <Video className="w-8 h-8 text-zinc-600" />
                   </div>
-                  <p className="text-sm font-medium">Your video preview will appear here</p>
+                  <div className="space-y-2">
+                    <p className="text-zinc-400 font-medium">بانتظار الإلهام...</p>
+                    <p className="text-zinc-600 text-xs">أدخل موضوعاً لبدء تصميم مقاطعك الروحانية</p>
+                  </div>
                 </div>
               )}
             </div>
@@ -213,19 +313,68 @@ export default function App() {
             <div className="absolute -bottom-4 -left-4 w-24 h-24 bg-emerald-500/20 blur-2xl rounded-full" />
           </div>
 
-          {segments.length > 0 && (
+          {generatedVideos.length > 1 && (
+            <div className="flex items-center gap-4">
+              <button
+                onClick={() => setActiveVideoIndex(prev => Math.max(0, prev - 1))}
+                disabled={activeVideoIndex === 0}
+                className="p-2 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400 disabled:opacity-30 hover:text-white transition-colors"
+              >
+                <ChevronLeft className="w-6 h-6" />
+              </button>
+              <div className="flex gap-2">
+                {generatedVideos.map((_, idx) => (
+                  <div
+                    key={idx}
+                    className={cn(
+                      "w-2 h-2 rounded-full transition-all",
+                      activeVideoIndex === idx ? "bg-emerald-500 w-4" : "bg-zinc-800"
+                    )}
+                  />
+                ))}
+              </div>
+              <button
+                onClick={() => setActiveVideoIndex(prev => Math.min(generatedVideos.length - 1, prev + 1))}
+                disabled={activeVideoIndex === generatedVideos.length - 1}
+                className="p-2 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400 disabled:opacity-30 hover:text-white transition-colors"
+              >
+                <ChevronRight className="w-6 h-6" />
+              </button>
+            </div>
+          )}
+
+          {generatedVideos.length > 0 && (
             <motion.div 
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
-              className="mt-8 flex gap-4"
+              className="flex flex-col gap-4 w-full"
             >
-              <button className="px-6 py-2 rounded-full bg-zinc-800 hover:bg-zinc-700 transition-colors text-sm font-medium flex items-center gap-2">
-                <Download className="w-4 h-4" />
-                Export Video
+              <button 
+                onClick={downloadVideo}
+                disabled={isExporting}
+                className="w-full py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 transition-colors text-sm font-medium flex items-center justify-center gap-2"
+              >
+                {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                {isExporting ? 'جاري التجهيز (يرجى الانتظار)...' : renderedVideoUrl ? 'تجهيز نسخة أخرى' : 'تجهيز الفيديو للتحميل'}
               </button>
-              <div className="flex items-center gap-2 text-emerald-400 text-sm font-medium">
+              {renderedVideoUrl && (
+                <div className="space-y-2 w-full">
+                  <a 
+                    href={renderedVideoUrl}
+                    download={`spiritual-video-${activeVideoIndex + 1}.webm`}
+                    className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white transition-colors text-sm font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20"
+                  >
+                    <Download className="w-4 h-4" />
+                    حفظ الفيديو في الجهاز
+                  </a>
+                  <p className="text-[10px] text-zinc-500 text-center">
+                    إذا لم يبدأ التحميل تلقائياً، اضغط على الزر أعلاه أو استخدم النقاط الثلاث في المشغل
+                  </p>
+                </div>
+              )}
+              <div className="flex items-center justify-center gap-2 text-emerald-400 text-sm font-medium">
                 <CheckCircle2 className="w-4 h-4" />
-                Ready to share
+                جاهز للمشاركة
               </div>
             </motion.div>
           )}

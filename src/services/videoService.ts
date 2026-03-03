@@ -12,20 +12,19 @@ export async function generateVideoScript(prompt: string): Promise<VideoScript> 
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
   const response = await ai.models.generateContent({
     model: "gemini-3-flash-preview",
-    contents: `Create a professional, emotional Islamic short video script (9:16) in Arabic based on the following theme: "${prompt}".
+    contents: `Create a very simple, short Islamic video script in Arabic for: "${prompt}".
     
-    The script MUST follow this exact structure:
-    1. Hook: A powerful, emotional opening statement in Arabic that captures attention immediately.
-    2. Transition: A smooth bridge like "تخيل.. لحظة واحدة قد تغير كل شيء" (Imagine.. one moment might change everything).
-    3. Core: A beautiful, short Dua (prayer) or a verse from the Quran/Hadith that fits the theme.
-    4. CTA: A gentle reminder to share the video for rewards (Sadaqah Jariyah).
+    Structure:
+    1. Hook: One short sentence.
+    2. Core: One short Dua or reminder.
+    3. CTA: One short sentence.
 
     Requirements:
-    - Language: High-quality Modern Standard Arabic (Fusha).
-    - Tone: Spiritual, calm, and deeply emotional.
-    - Text constraints: Max 5-7 words per segment. Use line breaks (\n) if a segment needs to be split for better visual balance.
-    - Total duration: 15-22 seconds.
-    - Ensure all Arabic text is grammatically perfect and uses evocative spiritual vocabulary.`,
+    - Language: Simple Arabic.
+    - NO HTML. NO <br>.
+    - Max 3-4 segments total.
+    - Max 5 words per segment.
+    - Total duration: 10-12 seconds.`,
     config: {
       responseMimeType: "application/json",
       responseSchema: {
@@ -36,8 +35,8 @@ export async function generateVideoScript(prompt: string): Promise<VideoScript> 
             items: {
               type: Type.OBJECT,
               properties: {
-                text: { type: Type.STRING, description: "Arabic text to display on screen" },
-                durationInSeconds: { type: Type.NUMBER, description: "Duration of this segment" },
+                text: { type: Type.STRING, description: "Simple Arabic text. NO HTML." },
+                durationInSeconds: { type: Type.NUMBER, description: "Duration (e.g. 3)" },
               },
               required: ["text", "durationInSeconds"],
             },
@@ -48,5 +47,12 @@ export async function generateVideoScript(prompt: string): Promise<VideoScript> 
     },
   });
 
-  return JSON.parse(response.text);
+  const text = response.text;
+  const cleanText = text.replace(/<br\s*\/?>/gi, '\n');
+  return JSON.parse(cleanText);
+}
+
+export async function generateBulkVideoScripts(prompt: string, count: number): Promise<VideoScript[]> {
+  const promises = Array.from({ length: count }, () => generateVideoScript(prompt));
+  return Promise.all(promises);
 }
